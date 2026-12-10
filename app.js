@@ -34,6 +34,10 @@ const { generalLimiter, strictLimiter } = require('./middleware/rateLimiter');
 
 const app = express();
 
+// Express 5 parses query strings "simple" by default; keep Express 4's nested parsing
+// (a[b]=1, ids[]=1) so existing clients behave exactly as before.
+app.set('query parser', 'extended');
+
 /* =========================
    CORS CONFIG
 ========================= */
@@ -76,6 +80,12 @@ app.use(
 ========================= */
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true }));
+// Express 5 leaves req.body undefined when a request has no body; routes destructure it,
+// so keep Express 4's empty-object default (a missing field then gets a 400, not a 500).
+app.use((req, res, next) => {
+  if (req.body === undefined) req.body = {};
+  next();
+});
 
 /* =========================
    COOKIE & SECURITY
@@ -140,7 +150,7 @@ app.use('/api/hmi',                 generalLimiter, hmiRoutes);
 /* =========================
    404 HANDLER
 ========================= */
-app.use('*', (req, res) => {
+app.use((req, res) => {
   res.status(404).json({ error: 'Route not found' });
 });
 

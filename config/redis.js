@@ -3,6 +3,9 @@ const logger = require('../utils/logger');
 
 const client = createClient({
   url: process.env.REDIS_URL,
+  // node-redis 6 switched its default protocol to RESP3, which needs Redis server 6+.
+  // Stay on RESP2 (the v5 default) so it works with whatever Redis the server runs.
+  RESP: 2,
 });
 
 client.on('error', (err) => logger.error('Redis Client Error:', err.message));
