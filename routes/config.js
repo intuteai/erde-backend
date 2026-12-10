@@ -1,7 +1,7 @@
 // routes/config.js
 const express = require('express');
 const multer = require('multer');
-const xlsx = require('xlsx');
+const { readSheetRows } = require('../utils/readSheetRows');
 const db = require('../config/postgres');
 const authenticateToken = require('../middleware/auth');
 const checkPermission = require('../middleware/checkPermission');
@@ -18,9 +18,7 @@ router.post('/can-mapping', authenticateToken, checkPermission('config', 'write'
   if (!vehicleId) return res.status(400).json({ error: 'vehicle_master_id required' });
 
   try {
-    const workbook = xlsx.readFile(req.file.path);
-    const sheet = workbook.Sheets[workbook.SheetNames[0]];
-    const data = xlsx.utils.sheet_to_json(sheet);
+    const data = await readSheetRows(req.file.path);
 
     const insertQuery = `
       INSERT INTO vehicle_can_signals (
