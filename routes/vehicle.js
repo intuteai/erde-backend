@@ -12,8 +12,31 @@ const {
   LIVE_CACHE_TTL_MS,
 } = require('../services/liveCache');
 const { fetchVehicleUsage } = require('../services/vehicleUsage');
+const { HOLD_MS, buildHeldRow, holdSeries } = require('../utils/liveHold');
 
 const router = express.Router();
+
+/**
+ * Latest live snapshot for one vehicle, as shown on Live View and the live stream.
+ * Reads live_values_clean (implausible readings are NULL) and holds each parameter's last
+ * valid value for up to HOLD_MS — see utils/liveHold.js. Returns {} when there is no data.
+ */
+const fetchLiveSnapshot = async (id) => {
+  const result = await db.query(
+    `
+    SELECT *
+    FROM live_values_clean
+    WHERE vehicle_master_id = $1
+      AND recorded_at >= (SELECT MAX(recorded_at) FROM live_values WHERE vehicle_master_id = $1)
+                         - ($2 * INTERVAL '1 millisecond')
+    ORDER BY recorded_at DESC
+    LIMIT 120
+    `,
+    [id, HOLD_MS]
+  );
+  if (!result.rows.length) return {};
+  return formatLiveData(buildHeldRow(result.rows));
+};
 
 /* =========================
    SHARED HELPERS
@@ -481,11 +504,32 @@ router.get(
           WHERE vm.vehicle_master_id = $1
             AND ($2::int IS NULL OR cm.user_id = $2)
         ),
+        -- Latest counter reading that is not a lost-frame value (live_values_clean) and is
+        -- confirmed by another reading within 10 kWh in the previous 10 minutes — so a one-off
+        -- corrupt value (e.g. 222,195 kWh) never shows as the vehicle's total. Same rule as
+        -- services/vehicleUsage.js.
         latest_live AS (
-          SELECT total_running_hrs, total_kwh_consumed
-          FROM live_values
-          WHERE vehicle_master_id = $1
-          ORDER BY recorded_at DESC
+          SELECT r.total_running_hrs, r.total_kwh_consumed
+          FROM (
+            SELECT c.live_id, c.vehicle_master_id, c.recorded_at, c.total_running_hrs, c.total_kwh_consumed
+            FROM live_values_clean c
+            WHERE c.vehicle_master_id = $1
+              AND c.total_kwh_consumed IS NOT NULL
+            ORDER BY c.recorded_at DESC
+            LIMIT 50                     -- keeps this an index range scan
+          ) r
+          -- LATERAL + LIMIT 1 (not EXISTS): checked per candidate row; an EXISTS gets turned
+          -- into a join over the vehicle's whole history (full table scan).
+          CROSS JOIN LATERAL (
+              SELECT 1 FROM live_values n
+              WHERE n.vehicle_master_id = r.vehicle_master_id
+                AND n.recorded_at >= r.recorded_at - INTERVAL '10 minutes'
+                AND n.recorded_at <= r.recorded_at
+                AND n.live_id <> r.live_id
+                AND ABS(n.total_kwh_consumed - r.total_kwh_consumed) <= 10
+            LIMIT 1
+          ) confirmed
+          ORDER BY r.recorded_at DESC
           LIMIT 1
         )
         SELECT vi.*, ll.total_running_hrs, ll.total_kwh_consumed
@@ -571,18 +615,7 @@ router.get(
       // --- Fresh DB fetch ---
       const inflightPromise = (async () => {
         try {
-          const result = await db.query(
-            `
-            SELECT *
-            FROM live_values
-            WHERE vehicle_master_id = $1
-            ORDER BY recorded_at DESC
-            LIMIT 1
-            `,
-            [id]
-          );
-          if (!result.rows.length) return {};
-          return formatLiveData(result.rows[0]);
+          return await fetchLiveSnapshot(id);
         } catch (err) {
           logger.error(`Live fetch error for vehicle ${id}: ${err.message}`);
           return {};
@@ -639,21 +672,20 @@ router.get(
         return res.json([]);
       }
 
+      // live_values_clean: implausible readings are NULL; holdSeries then bridges short
+      // runs of them with the last valid value, so the chart line neither spikes nor breaks
+      // for a corrupt frame (a long run still shows as a gap) — see utils/liveHold.js.
       const result = await db.query(
         `
         SELECT
           recorded_at,
-          CASE
-            WHEN stack_voltage_v IS NOT NULL AND battery_current_a IS NOT NULL
-            THEN ROUND((stack_voltage_v * ABS(battery_current_a)) / 1000.0, 4)
-            ELSE NULL
-          END               AS output_power_kw,
+          stack_voltage_v,
           motor_speed_rpm,
           motor_torque_value AS motor_torque_nm,
           battery_current_a  AS dc_current_a,
           motor_ac_current_a AS ac_current_a,
           motor_ac_voltage_v AS ac_voltage_v
-        FROM live_values
+        FROM live_values_clean
         WHERE vehicle_master_id = $1
           AND recorded_at >= $2::timestamptz - (INTERVAL '1 minute' * $3)
           AND recorded_at <= $2::timestamptz
@@ -663,10 +695,25 @@ router.get(
         [id, latest, minutes]
       );
 
+      const rows = holdSeries(result.rows, [
+        'stack_voltage_v', 'motor_speed_rpm', 'motor_torque_nm', 'dc_current_a', 'ac_current_a',
+      ]).map(({ stack_voltage_v, ...r }) => ({
+        recorded_at:     r.recorded_at,
+        output_power_kw:
+          stack_voltage_v != null && r.dc_current_a != null
+            ? Math.round(Number(stack_voltage_v) * Math.abs(Number(r.dc_current_a)) / 1000 * 10000) / 10000
+            : null,
+        motor_speed_rpm: r.motor_speed_rpm,
+        motor_torque_nm: r.motor_torque_nm,
+        dc_current_a:    r.dc_current_a,
+        ac_current_a:    r.ac_current_a,
+        ac_voltage_v:    r.ac_voltage_v,
+      }));
+
       logger.info(
-        `Timeseries vehicle=${id}: ${result.rows.length} rows anchored to ${latest}`
+        `Timeseries vehicle=${id}: ${rows.length} rows anchored to ${latest}`
       );
-      res.json(result.rows);
+      res.json(rows);
     } catch (err) {
       logger.error(`GET /vehicles/${id}/timeseries error: ${err.message}`);
       res.status(500).json({ error: 'Server error' });
@@ -989,18 +1036,7 @@ router.get(
         if (!current?.inflight) {
           const inflightPromise = (async () => {
             try {
-              const result = await db.query(
-                `
-                SELECT *
-                FROM live_values
-                WHERE vehicle_master_id = $1
-                ORDER BY recorded_at DESC
-                LIMIT 1
-                `,
-                [id]
-              );
-              if (!result.rows.length) return {};
-              return formatLiveData(result.rows[0]);
+              return await fetchLiveSnapshot(id);
             } catch (err) {
               logger.error(`SSE fetch error for vehicle ${id}: ${err.message}`);
               return {};

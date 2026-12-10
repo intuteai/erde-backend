@@ -125,7 +125,8 @@ router.get(
  * GET /api/motor/analytics/:id/hourly?date=YYYY-MM-DD
  *
  * Hour-by-hour breakdown for ONE calendar day, queried directly from
- * live_values (not the daily rollup table — a single day's worth of rows
+ * live_values_clean — live_values with out-of-range readings shown as NULL —
+ * (not the daily rollup table — a single day's worth of rows
  * for one vehicle is small, and idx_live(vehicle_master_id, recorded_at)
  * covers this filter directly). Lets the UI show a real trend across a
  * past day instead of a single summary bar.
@@ -169,7 +170,7 @@ router.get(
           MAX(motor_temp_c)              AS max_motor_temp_c,
           MAX(motor_speed_rpm)           AS max_motor_speed_rpm
 
-        FROM live_values
+        FROM live_values_clean   -- implausible readings already NULL (see docs/migrations/2026-12-10-*)
         WHERE vehicle_master_id = $1
           AND recorded_at >= $2::date
           AND recorded_at <  $2::date + INTERVAL '1 day'

@@ -29,6 +29,19 @@ const flattenAlarms = (alarms, out = {}) => {
 // Helpers used only for computing stats
 // ────────────────────────────────────────────────
 
+// Module arrays with every out-of-range or non-numeric reading replaced by null.
+const sanitizeModules = (modules, min, max) => {
+  if (!Array.isArray(modules)) return [];
+  return modules.map((m) =>
+    Array.isArray(m)
+      ? m.map((v) => {
+          const n = toNumber(v);
+          return n != null && n >= min && n <= max ? n : null;
+        })
+      : []
+  );
+};
+
 const flattenNumericModules = (modules) => {
   if (!Array.isArray(modules)) return [];
   return modules.flatMap((m) =>
@@ -123,9 +136,11 @@ function formatLiveData(row) {
 
   const r = row;
 
-  // Input arrays (nested structure – coming from JSONB)
-  const cellModules = Array.isArray(r.cell_modules) ? r.cell_modules : [];
-  const tempModules = Array.isArray(r.temp_modules) ? r.temp_modules : [];
+  // Input arrays (nested structure – coming from JSONB). Per-cell readings outside the
+  // engineering ranges (cell voltage 0–4 V, battery temperature -20–150 °C) are shown as
+  // null ("–") and left out of the min/max/avg stats — same rule as live_values_clean.
+  const cellModules = sanitizeModules(r.cell_modules, 0, 4);
+  const tempModules = sanitizeModules(r.temp_modules, -20, 150);
 
   // ────────────────────────────────────────────────
   // Cell voltage stats (pack + per module)

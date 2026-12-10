@@ -138,7 +138,8 @@ router.get(
  * GET /api/battery/analytics/:id/hourly?date=YYYY-MM-DD
  *
  * Hour-by-hour breakdown for ONE calendar day, queried directly from
- * live_values — same reasoning as motor.js's /hourly route. Cell
+ * live_values_clean (out-of-range readings shown as NULL) — same reasoning
+ * as motor.js's /hourly route. Cell
  * temperature comes from the same temp_modules unnest used by
  * populate_battery_analytics_daily(); pack temperature and SOC are plain
  * per-reading columns (min_temp_c/max_temp_c, soc_percent).
@@ -185,18 +186,23 @@ router.get(
           MAX(lv.soc_percent)            AS max_soc_percent,
           MIN(lv.soc_percent)            AS min_soc_percent
 
-        FROM live_values lv
+        FROM live_values_clean lv   -- implausible readings already NULL (see docs/migrations/2026-12-10-*)
         LEFT JOIN LATERAL (
-          SELECT
-            CASE
-              WHEN jsonb_typeof(sensor) = 'number' THEN sensor::numeric
-              WHEN jsonb_typeof(sensor) = 'string'
-               AND sensor::text ~ '^-?[0-9]+(\.[0-9]+)?$' THEN sensor::numeric
-              ELSE NULL
-            END AS temp_val
-          FROM jsonb_array_elements(lv.temp_modules) AS m(module)
-          CROSS JOIN LATERAL jsonb_array_elements(m.module) AS sensor
-        ) t ON lv.temp_modules IS NOT NULL
+          SELECT temp_val
+          FROM (
+            SELECT
+              CASE
+                WHEN jsonb_typeof(sensor) = 'number' THEN sensor::numeric
+                WHEN jsonb_typeof(sensor) = 'string'
+                 AND (sensor #>> '{}') ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN (sensor #>> '{}')::numeric
+              END AS temp_val
+            FROM jsonb_array_elements(CASE WHEN jsonb_typeof(lv.temp_modules) = 'array'
+                                           THEN lv.temp_modules ELSE '[]'::jsonb END) AS m(module)
+            CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(m.module) = 'array'
+                                                         THEN m.module ELSE '[]'::jsonb END) AS sensor
+          ) s
+          WHERE temp_val BETWEEN -20 AND 150   -- battery temperature range
+        ) t ON true
 
         WHERE lv.vehicle_master_id = $1
           AND lv.recorded_at >= $2::date
