@@ -159,21 +159,15 @@ router.get(
         SELECT
           EXTRACT(HOUR FROM recorded_at)::int AS hour,
 
-          MAX(
-            CASE
-              WHEN motor_torque_value IS NOT NULL AND motor_speed_rpm IS NOT NULL
-              THEN (ABS(motor_torque_value) * motor_speed_rpm * 2 * pi()) / (60 * 1000)
-            END
-          )                             AS max_op_power_kw,
-          MAX(ABS(motor_torque_value))   AS max_op_torque_nm,
-          MAX(ABS(motor_ac_current_a))   AS max_op_current_a,
+          MAX(motor_kw)                  AS max_op_power_kw,
+          MAX(torque)                    AS max_op_torque_nm,
+          MAX(ac)                        AS max_op_current_a,
           MAX(motor_temp_c)              AS max_motor_temp_c,
-          MAX(motor_speed_rpm)           AS max_motor_speed_rpm
+          MAX(rpm)::int                  AS max_motor_speed_rpm
 
-        FROM live_values_clean   -- implausible readings already NULL (see docs/migrations/2026-12-10-*)
-        WHERE vehicle_master_id = $1
-          AND recorded_at >= $2::date
-          AND recorded_at <  $2::date + INTERVAL '1 day'
+        -- Same rows the daily rollup uses: implausible values NULL and short corrupted bursts
+        -- filtered (docs/migrations/2026-12-10-* and 2026-12-11-analytics-glitch-filter.sql).
+        FROM analytics_rows($1, $2::date, $2::date + 1)
         GROUP BY EXTRACT(HOUR FROM recorded_at)
         ORDER BY hour
         `,

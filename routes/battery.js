@@ -172,13 +172,8 @@ router.get(
         SELECT
           EXTRACT(HOUR FROM lv.recorded_at)::int AS hour,
 
-          MAX(
-            CASE
-              WHEN lv.stack_voltage_v IS NOT NULL AND lv.battery_current_a IS NOT NULL
-              THEN (lv.stack_voltage_v * ABS(lv.battery_current_a)) / 1000.0
-            END
-          )                              AS max_power_delivered_kw,
-          MAX(ABS(lv.battery_current_a)) AS max_op_dc_current_a,
+          MAX(lv.batt_kw)                AS max_power_delivered_kw,
+          MAX(lv.amps)                   AS max_op_dc_current_a,
           MAX(t.temp_val)                AS max_cell_temp_c,
           MIN(t.temp_val)                AS min_cell_temp_c,
           MAX(lv.max_temp_c)             AS max_pack_temp_c,
@@ -186,7 +181,9 @@ router.get(
           MAX(lv.soc_percent)            AS max_soc_percent,
           MIN(lv.soc_percent)            AS min_soc_percent
 
-        FROM live_values_clean lv   -- implausible readings already NULL (see docs/migrations/2026-12-10-*)
+        -- Same rows the daily rollup uses: implausible values NULL and short corrupted bursts
+        -- filtered (docs/migrations/2026-12-10-* and 2026-12-11-analytics-glitch-filter.sql).
+        FROM analytics_rows($1, $2::date, $2::date + 1) lv
         LEFT JOIN LATERAL (
           SELECT temp_val
           FROM (
@@ -204,9 +201,6 @@ router.get(
           WHERE temp_val BETWEEN -20 AND 150   -- battery temperature range
         ) t ON true
 
-        WHERE lv.vehicle_master_id = $1
-          AND lv.recorded_at >= $2::date
-          AND lv.recorded_at <  $2::date + INTERVAL '1 day'
         GROUP BY EXTRACT(HOUR FROM lv.recorded_at)
         ORDER BY hour
         `,
